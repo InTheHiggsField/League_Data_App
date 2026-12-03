@@ -5,7 +5,9 @@
  *
  * Data layout per tier group and role:
  *   combos:   [championId, games, wins, spread, conservativeSpread, matchupsUsed,
- *              physicalShare, magicShare, trueShare]
+ *              physicalShare, magicShare, trueShare, rawGames, topPlayerShare, players]
+ *            games/wins are weighted: each player counts as at most T.player_cap games
+ *            (export_site.py player_weights()); rawGames is the real number of games.
  *   matchups: [championId, opponentId, games, wins]   (both combos >= 100 games, matchup >= 50)
  *
  * Champion builds live in builds_<tier group>.js (window.BUILD_DATA), loaded only
@@ -95,18 +97,36 @@
     return games < T.small
       ? `<span class="badge small-sample" title="Fewer than ${T.small} games recorded">Small sample size</span>` : "";
   }
+  // Warning for combos where one player made a big share of the games.
+  function onePlayerText(c) {
+    return `${pct(c.top, 0)} of these games come from a single player (${c.players.toLocaleString()} players in total), ` +
+      `so the numbers mostly reflect how that one person plays. Treat this as too small a sample to trust.`;
+  }
+  function oneBadge(c) {
+    return c && c.top >= (T.one_player || 1)
+      ? `<span class="badge one-player" title="${esc(onePlayerText(c))}">Mostly one player</span>` : "";
+  }
+  function gamesTitle(c) {
+    return c.raw !== c.games
+      ? `${c.raw.toLocaleString()} games played; counted as ${c.games.toLocaleString()} because each player counts for at most ${T.player_cap} games`
+      : `${c.raw.toLocaleString()} games played`;
+  }
   function champCell(id, games, extra = "") {
-    return `<td><div class="champ"><a class="champ-link" href="${profileHref(id)}" title="Open ${esc(champ(id).name)}'s profile">${icon(id)}<span class="name">${esc(champ(id).name)}</span></a>${extra}${smallBadge(games)}</div></td>`;
+    const c = comboCache && comboCache.get(id);
+    return `<td><div class="champ"><a class="champ-link" href="${profileHref(id)}" title="Open ${esc(champ(id).name)}'s profile">${icon(id)}<span class="name">${esc(champ(id).name)}</span></a>${extra}${smallBadge(games)}${oneBadge(c)}</div></td>`;
   }
   function champChip(id, inner) {
     return `<a class="chip" href="${profileHref(id)}" title="Open ${esc(champ(id).name)}'s profile">${icon(id)}${inner}</a>`;
   }
 
   function roleData() { return D.groups[state.tier].roles[state.role]; }
+  let comboCache = null;   // last combosById() result, used by champCell for badges
   function combosById() {
     const m = new Map();
     for (const c of roleData().combos) m.set(c[0], { id: c[0], games: c[1], wins: c[2], wr: c[2] / c[1], spread: c[3], safe: c[4], k: c[5],
-                                                    phys: c[6] || 0, magic: c[7] || 0, tru: c[8] || 0 });
+                                                    phys: c[6] || 0, magic: c[7] || 0, tru: c[8] || 0,
+                                                    raw: c[9] ?? c[1], top: c[10] || 0, players: c[11] || 0 });
+    comboCache = m;
     return m;
   }
 
@@ -151,7 +171,7 @@
         <td class="num" title="Point estimate ±${pct(c.spread)} across ${c.k} lane opponents">±${pct(c.safe)}</td>
         <td class="num floor" title="Winrate minus spread: roughly how it does in one of its harder matchups">${pct(c.floor)}</td>
         <td class="num" title="Share of matchups expected to be above 50%">${pct(c.fav, 0)}</td>
-        <td class="num">${c.games.toLocaleString()}</td>
+        <td class="num" title="${gamesTitle(c)}">${c.raw.toLocaleString()}</td>
         <td><div class="chips">${chips}</div></td>
       </tr>`;
     });
@@ -252,7 +272,7 @@
 
     input.value = champ(enemy.id).name;
     card.hidden = false;
-    card.innerHTML = `<a href="${profileHref(enemy.id)}" title="Open ${esc(champ(enemy.id).name)}'s profile">${icon(enemy.id)}</a><div><div class="title"><a class="plain-link" href="${profileHref(enemy.id)}">${esc(champ(enemy.id).name)}</a> ${smallBadge(enemy.games)}</div>
+    card.innerHTML = `<a href="${profileHref(enemy.id)}" title="Open ${esc(champ(enemy.id).name)}'s profile">${icon(enemy.id)}</a><div><div class="title"><a class="plain-link" href="${profileHref(enemy.id)}">${esc(champ(enemy.id).name)}</a> ${smallBadge(enemy.games)}${oneBadge(enemy)}</div>
       <div class="muted small">${state.role} · ${pct(enemy.wr)} winrate · ${enemy.games.toLocaleString()} games · ${esc(D.groups[state.tier].label)}</div></div>`;
 
     const rows = roleData().matchups.filter((m) => m[1] === enemy.id)
@@ -339,17 +359,19 @@
       <div class="profile-head">
         <div class="portrait">${icon(id)}</div>
         <div class="head-main">
-          <div class="title">${name} ${smallBadge(c.games)}</div>
+          <div class="title">${name} ${smallBadge(c.games)}${oneBadge(c)}</div>
           <div class="role-pills">${roleLinks}</div>
           <div class="stat-row">
             <div class="stat"><span class="stat-val ${wrClass(c.wr)}" title="95% range: ${pct(lo)} – ${pct(hi)}">${pct(c.wr)}</span><span class="stat-label">Winrate</span></div>
-            <div class="stat"><span class="stat-val">${pct(c.games / g.games)}</span><span class="stat-label">Pick rate</span></div>
+            <div class="stat"><span class="stat-val">${pct(c.raw / g.games)}</span><span class="stat-label">Pick rate</span></div>
             <div class="stat"><span class="stat-val">${pct(bans / g.games)}</span><span class="stat-label">Ban rate</span></div>
-            <div class="stat"><span class="stat-val">${c.games.toLocaleString()}</span><span class="stat-label">Games</span></div>
+            <div class="stat" title="${gamesTitle(c)}"><span class="stat-val">${c.raw.toLocaleString()}</span><span class="stat-label">Games</span></div>
             <div class="stat"><span class="stat-val">${c.safe != null ? "±" + pct(c.safe) : "–"}</span><span class="stat-label">Matchup spread</span></div>
           </div>
         </div>
       </div>
+
+      ${c.top >= (T.one_player || 1) ? `<div class="warn-box"><strong>Mostly one player.</strong> ${esc(onePlayerText(c))}</div>` : ""}
 
       <h2 class="swoosh">Damage Profile</h2>
       ${dmg ? `<div class="dmg-bar" title="Share of damage dealt to champions">
@@ -509,7 +531,10 @@
 
   $("rules").textContent =
     `Only champion + role combos with ${T.combo}+ recorded games are shown; under ${T.small} games is marked ` +
-    `"small sample size". Winrates count the whole game: the match data says which team won, not who won the lane.`;
+    `"small sample size". Each player counts for at most ${T.player_cap} games per champion and role, so one-tricks ` +
+    `can't dominate a champion's numbers. "Mostly one player" marks champions where one person played ` +
+    `${pct(T.one_player || 1, 0)}+ of the games: that data is too small a sample to trust. ` +
+    `Winrates count the whole game: the match data says which team won, not who won the lane.`;
 
   readHash();
   render();

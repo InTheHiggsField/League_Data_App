@@ -515,3 +515,11 @@ code { font-size: 13px; background: rgba(0, 0, 0, .07); padding: 1px 4px; border
   border-color: #6b3204; text-shadow: 0 1px 2px #5a2400;
 }
 td.floor { font-family: var(--serif); font-size: 16px; color: #3a230d; }
+
+/* "Mostly one player" warning */
+.badge.one-player { color: #fff4e0; background: linear-gradient(#c8562f, #8f2f14); border: 1px solid #5c1c0a; }
+.warn-box {
+  margin: -6px 0 16px; padding: 9px 12px; font-size: 14px; color: #5a1e0c;
+  background: #f4d9b8; border: 2px solid #a8452a; border-radius: 3px;
+}
+.warn-box strong { color: #8f2f14; }

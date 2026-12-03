@@ -39,6 +39,9 @@ MIN_BUILD_GAMES = MIN_COMBO_GAMES  # games with a timeline needed before a build
                                    # (per champion + role + rank group + enemy comp type)
 STARTER_SECONDS = 90       # purchases in the first 90 seconds count as starting items
 MIN_OPTION_GAMES = 10      # an item / path / boots option needs this many games to be listed
+PLAYER_CAP = 10            # one player counts as at most this many games per champion + role
+                           # (per rank group); see player_weights()
+ONE_PLAYER_SHARE = 0.20    # a combo where one player made 20%+ of the games gets a warning on the site
 
 ROLES = ["top", "jungle", "mid", "bot", "support"]
 TIER_GROUPS = {
@@ -90,6 +93,22 @@ def matchup_spread(matchups, z=1.0):
     return math.sqrt(true_var), math.sqrt(upper_var), k
 
 
+def player_weights(per_player, cap=PLAYER_CAP):
+    """
+    Caps how much any single player can move a champion's numbers.
+
+    per_player: {(role, champion, puuid): [games, wins, ...]}
+    Returns {(role, champion, puuid): weight}. A player with up to `cap` games on a
+    champion + role counts fully (weight 1). A player with more games gets weight
+    cap / games, so all their games together count as exactly `cap` games. Their
+    winrate and builds still count, just as one player instead of dozens of games.
+
+    Without this, seed players (whose whole match history we download) can make up
+    half of an off-meta champion's games, e.g. one Neeko top player = 53% of games.
+    """
+    return {k: min(1.0, cap / v[0]) for k, v in per_player.items() if v[0] > 0}
+
+
 def patch_key(patch):
     return tuple(int(x) for x in patch.split(".") if x.isdigit())
 
@@ -121,12 +140,13 @@ def export(db_path="league.db", out_path="docs/data.js", patches_arg=None):
                                 patches):
         games_by_tier[tier] += n
 
-    combo_rows = conn.execute(f"""
-        SELECT m.tier, p.role, p.champion_id, COUNT(*), SUM(p.win),
+    # Per-player rows, so each player's influence can be capped (see player_weights()).
+    player_rows = conn.execute(f"""
+        SELECT m.tier, p.role, p.champion_id, p.puuid, COUNT(*), SUM(p.win),
                SUM(COALESCE(p.phys_dmg, 0)), SUM(COALESCE(p.magic_dmg, 0)), SUM(COALESCE(p.true_dmg, 0))
         FROM participants p JOIN matches m ON m.match_id = p.match_id
         WHERE {GOOD} AND {pf} AND p.role IS NOT NULL
-        GROUP BY m.tier, p.role, p.champion_id""", patches).fetchall()
+        GROUP BY m.tier, p.role, p.champion_id, p.puuid""", patches).fetchall()
 
     ban_rows = conn.execute(f"""
         SELECT m.tier, b.champion_id, COUNT(DISTINCT b.match_id)
@@ -134,31 +154,44 @@ def export(db_path="league.db", out_path="docs/data.js", patches_arg=None):
         WHERE {GOOD} AND {pf} GROUP BY m.tier, b.champion_id""", patches).fetchall()
 
     matchup_rows = conn.execute(f"""
-        SELECT m.tier, p.role, p.champion_id, o.champion_id, COUNT(*), SUM(p.win)
+        SELECT m.tier, p.role, p.champion_id, p.puuid, o.champion_id, COUNT(*), SUM(p.win)
         FROM participants p
         JOIN matches m ON m.match_id = p.match_id
         JOIN participants o ON o.match_id = p.match_id AND o.role = p.role AND o.team_id != p.team_id
         WHERE {GOOD} AND {pf} AND p.role IS NOT NULL
-        GROUP BY m.tier, p.role, p.champion_id, o.champion_id""", patches).fetchall()
+        GROUP BY m.tier, p.role, p.champion_id, p.puuid, o.champion_id""", patches).fetchall()
 
-    groups = {}
+    groups, weights = {}, {}
     for gkey, g in TIER_GROUPS.items():
         in_group = (lambda t: True) if g["tiers"] is None else (lambda t, ts=g["tiers"]: t in ts)
 
-        combos = defaultdict(lambda: [0, 0, 0, 0, 0])   # (role, champ) -> [games, wins, phys, magic, true]
-        for tier, role, cid, n, w, ph, mg, tr in combo_rows:
+        # Each player's totals on each champion + role within this rank group.
+        per_player = defaultdict(lambda: [0, 0, 0, 0, 0])   # (role, champ, puuid) -> [games, wins, phys, magic, true]
+        for tier, role, cid, puuid, n, w, ph, mg, tr in player_rows:
             if in_group(tier):
                 for i, v in enumerate((n, w, ph, mg, tr)):
-                    combos[(role, cid)][i] += v
+                    per_player[(role, cid, puuid)][i] += v
+        wt = player_weights(per_player)
+        weights[gkey] = wt
+
+        # combo -> [weighted games, weighted wins, phys, magic, true, raw games, top player's raw games, players]
+        combos = defaultdict(lambda: [0.0, 0.0, 0, 0, 0, 0, 0, 0])
+        for (role, cid, puuid), (n, w, ph, mg, tr) in per_player.items():
+            c, x = combos[(role, cid)], wt[(role, cid, puuid)]
+            c[0] += n * x; c[1] += w * x
+            c[2] += ph; c[3] += mg; c[4] += tr
+            c[5] += n; c[6] = max(c[6], n); c[7] += 1
+
         bans = defaultdict(int)
         for tier, cid, n in ban_rows:
             if in_group(tier):
                 bans[cid] += n
-        mus = defaultdict(lambda: [0, 0])               # (role, champ, opp) -> [games, wins]
-        for tier, role, cid, oid, n, w in matchup_rows:
+        mus = defaultdict(lambda: [0.0, 0.0])               # (role, champ, opp) -> [weighted games, weighted wins]
+        for tier, role, cid, puuid, oid, n, w in matchup_rows:
             if in_group(tier):
-                mus[(role, cid, oid)][0] += n
-                mus[(role, cid, oid)][1] += w
+                x = wt.get((role, cid, puuid), 1.0)
+                mus[(role, cid, oid)][0] += n * x
+                mus[(role, cid, oid)][1] += w * x
 
         by_champ = defaultdict(list)                    # (role, champ) -> [(games, wins)] for spread
         for (role, cid, oid), (n, w) in mus.items():
@@ -166,17 +199,19 @@ def export(db_path="league.db", out_path="docs/data.js", patches_arg=None):
 
         roles = {}
         for role in ROLES:
+            # The 100-game minimum uses capped (weighted) games, so one player can't carry a combo over it.
             shown = {cid for (r, cid), v in combos.items() if r == role and v[0] >= MIN_COMBO_GAMES}
             combo_list = []
             for cid in sorted(shown):
-                n, w, ph, mg, tr = combos[(role, cid)]
+                n, w, ph, mg, tr, raw, top, players = combos[(role, cid)]
                 spread, safe, k = matchup_spread(by_champ[(role, cid)])
                 dmg = max(ph + mg + tr, 1)
-                combo_list.append([cid, n, w,
+                combo_list.append([cid, round(n), round(w),
                                    None if spread is None else round(spread, 4),
                                    None if safe is None else round(safe, 4), k,
-                                   round(ph / dmg, 3), round(mg / dmg, 3), round(tr / dmg, 3)])
-            mu_list = [[cid, oid, n, w] for (r, cid, oid), (n, w) in mus.items()
+                                   round(ph / dmg, 3), round(mg / dmg, 3), round(tr / dmg, 3),
+                                   raw, round(top / raw, 3), players])
+            mu_list = [[cid, oid, round(n), round(w)] for (r, cid, oid), (n, w) in mus.items()
                        if r == role and cid in shown and oid in shown and n >= MIN_MATCHUP_GAMES]
             roles[role] = {"combos": combo_list, "matchups": sorted(mu_list)}
 
@@ -186,11 +221,12 @@ def export(db_path="league.db", out_path="docs/data.js", patches_arg=None):
 
     used = {c[0] for g in groups.values() for r in g["roles"].values() for c in r["combos"]}
     out_dir = os.path.dirname(out_path) or "."
-    build_meta, build_items = export_builds(conn, patches, groups, out_dir)
+    build_meta, build_items = export_builds(conn, patches, groups, out_dir, weights)
     data = {
         "generated": time.strftime("%Y-%m-%d %H:%M"),
         "patches": patches,
-        "thresholds": {"combo": MIN_COMBO_GAMES, "small": SMALL_SAMPLE_GAMES, "matchup": MIN_MATCHUP_GAMES},
+        "thresholds": {"combo": MIN_COMBO_GAMES, "small": SMALL_SAMPLE_GAMES, "matchup": MIN_MATCHUP_GAMES,
+                       "player_cap": PLAYER_CAP, "one_player": ONE_PLAYER_SHARE},
         "champions": {str(c): champions[c] for c in sorted(used)},
         "groups": groups,
         "items": build_items,
@@ -255,21 +291,22 @@ def _top(d, k, key=lambda kv: -kv[1][0]):
 def _summarize(a, general=None):
     """Turns one accumulator into the compact lists stored in builds_<group>.js."""
     n = a["n"]
-    out = {"n": n, "w": a["w"]}
+    R = lambda v: round(v)            # counts are weighted (decimals); store them as whole numbers
+    out = {"n": R(n), "w": R(a["w"])}
     if n < MIN_BUILD_GAMES:
         return out                     # not enough games: the site shows "not enough build data"
-    out["start"] = [[list(k), v[0], v[1]] for k, v in _top(a["start"], 2)]
-    out["boots"] = [[k, v[0], v[1], round(v[2] / v[0] / 60, 1)] for k, v in _top(a["boots"], 4)]
-    out["path"] = [[list(k), v[0], v[1]] for k, v in _top(a["path"], 3)]
+    out["start"] = [[list(k), R(v[0]), R(v[1])] for k, v in _top(a["start"], 2)]
+    out["boots"] = [[k, R(v[0]), R(v[1]), round(v[2] / v[0] / 60, 1)] for k, v in _top(a["boots"], 4)]
+    out["path"] = [[list(k), R(v[0]), R(v[1])] for k, v in _top(a["path"], 3)]
     out["slots"] = []
     for i in range(5):
         r = a["reached"][i]
-        items = [[k, v[0], v[1]] for k, v in _top(a["slots"][i], 4) if r and v[0] / r >= 0.03]
-        out["slots"].append({"r": r, "items": items})
+        items = [[k, R(v[0]), R(v[1])] for k, v in _top(a["slots"][i], 4) if r and v[0] / r >= 0.03]
+        out["slots"].append({"r": R(r), "items": items})
     out["mins"] = [round(t / c / 60, 1) if c else None for t, c in a["secs"]]
-    out["core"] = [[k, v[0], v[1]] for k, v in _top(a["any"], 6)]
-    out["skill"] = [[k, v[0], v[1]] for k, v in _top(a["skill"], 2)]
-    out["first3"] = [[k, c] for k, c in a["first3"].most_common(1)]
+    out["core"] = [[k, R(v[0]), R(v[1])] for k, v in _top(a["any"], 6)]
+    out["skill"] = [[k, R(v[0]), R(v[1])] for k, v in _top(a["skill"], 2)]
+    out["first3"] = [[k, R(c)] for k, c in a["first3"].most_common(1)]
     if general is not None and general["n"]:
         # Situational: built much more often against this comp than in general.
         sit = []
@@ -277,12 +314,12 @@ def _summarize(a, general=None):
             rate_b = nb / n
             rate_g = general["any"].get(item, [0, 0])[0] / general["n"]
             if nb >= 10 and rate_b >= 0.05 and rate_b >= 1.4 * rate_g:
-                sit.append([item, round(rate_b, 3), round(rate_g, 3), nb, wb])
+                sit.append([item, round(rate_b, 3), round(rate_g, 3), R(nb), R(wb)])
         out["sit"] = sorted(sit, key=lambda s: s[2] - s[1])[:6]   # biggest jump first
     return out
 
 
-def export_builds(conn, patches, groups, out_dir):
+def export_builds(conn, patches, groups, out_dir, weights=None):
     """
     Builds from match timelines, for every champion + role shown on the site, in each
     rank group, split by the enemy team's damage type:
@@ -295,8 +332,12 @@ def export_builds(conn, patches, groups, out_dir):
     "Expected damage" uses each enemy champion's average magic share (what you know
     in champion select), not the damage they ended up dealing in that game.
 
+    Each game is weighted by the player's cap weight (see player_weights()), so a
+    one-trick's personal build doesn't become the champion's recommended build.
+
     Writes docs/builds_<group>.js and returns (meta for data.js, item names used).
     """
+    weights = weights or {}
     items = {r[0]: {"name": r[1], "completed": r[2], "boots": r[3], "depth": r[4], "tags": json.loads(r[5] or "[]")}
              for r in conn.execute("SELECT item_id, name, is_completed, is_boots, depth, tags FROM items")}
     have_tl = conn.execute("SELECT name FROM sqlite_master WHERE name='timelines'").fetchone()
@@ -336,12 +377,12 @@ def export_builds(conn, patches, groups, out_dir):
     timeline_games = Counter()
 
     rows = conn.execute(f"""
-        SELECT b.match_id, b.purchases, b.skills, m.tier, p.role, p.champion_id, p.team_id, p.win
+        SELECT b.match_id, b.purchases, b.skills, m.tier, p.role, p.champion_id, p.team_id, p.win, b.puuid
         FROM builds b
         JOIN participants p ON p.match_id = b.match_id AND p.puuid = b.puuid
         JOIN matches m ON m.match_id = b.match_id
         WHERE {GOOD} AND {pf} AND p.role IS NOT NULL""", patches)
-    for mid, purchases, skills, tier, role, cid, team, win in rows:
+    for mid, purchases, skills, tier, role, cid, team, win, puuid in rows:
         enemy = team_share.get((mid, 200 if team == 100 else 100))
         if enemy is None:
             continue
@@ -362,32 +403,34 @@ def export_builds(conn, patches, groups, out_dir):
 
         for group in tier_groups.get(tier, ["all"]):
             timeline_games[group] += 1
+            x = weights.get(group, {}).get((role, cid, puuid), 1.0)   # player cap weight
+            xw = x * win
             for comp in ("gen", comp_type(enemy)):
                 a = acc[(group, role, cid, comp)]
-                a["n"] += 1
-                a["w"] += win
+                a["n"] += x
+                a["w"] += xw
                 if start:
                     s = a["start"][tuple(sorted(start))]
-                    s[0] += 1; s[1] += win
+                    s[0] += x; s[1] += xw
                 if boots:
                     b = a["boots"][boots[0]]
-                    b[0] += 1; b[1] += win; b[2] += boots[1]
+                    b[0] += x; b[1] += xw; b[2] += boots[1] * x
                 if len(completed) >= 3:
                     p = a["path"][tuple(i for i, _ in completed[:3])]
-                    p[0] += 1; p[1] += win
+                    p[0] += x; p[1] += xw
                 for i, (item, sec) in enumerate(completed[:5]):
-                    a["reached"][i] += 1
+                    a["reached"][i] += x
                     sl = a["slots"][i][item]
-                    sl[0] += 1; sl[1] += win
+                    sl[0] += x; sl[1] += xw
                     if i < 3:
-                        a["secs"][i][0] += sec; a["secs"][i][1] += 1
+                        a["secs"][i][0] += sec * x; a["secs"][i][1] += x
                 for item, _ in completed:
                     an = a["any"][item]
-                    an[0] += 1; an[1] += win
+                    an[0] += x; an[1] += xw
                 if order:
                     sk = a["skill"][order]
-                    sk[0] += 1; sk[1] += win
-                    a["first3"][skills[:3]] += 1
+                    sk[0] += x; sk[1] += xw
+                    a["first3"][skills[:3]] += x
 
     used_items = set()
     for gkey, g in groups.items():

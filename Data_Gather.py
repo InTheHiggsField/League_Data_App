@@ -4,14 +4,19 @@ without losing progress or wasting API calls.
 
     python Data_Gather.py players                 # 1. sample ~200 players from every division, Iron IV -> Challenger
     python Data_Gather.py mark-stale              #    (once) skip the old June match IDs that have no tier
-    python Data_Gather.py ids                     # 2. last 14 days of solo-queue match IDs for each sampled player
+    python Data_Gather.py ids                   # 2. last 14 days of solo-queue match IDs for each sampled player
     python Data_Gather.py matches --limit 3000    # 3. download + parse queued matches (and their timelines)
     python Data_Gather.py timelines --limit 3000  #    timelines for matches stored before timelines were collected
     python Data_Gather.py status                  # progress per tier
     python Data_Gather.py items                   # item list from Data Dragon -> items table (no API key)
     python Data_Gather.py backfill-damage         # damage columns for stored matches, from raw JSON (no API)
 
-Options: players --per-division 200 | ids --days 14 | matches --limit N --no-raw --no-timelines
+Options: players --per-division 1000 | ids --days 14 --per-player 20 | matches --limit N --no-raw --no-timelines
+
+Why many players with few games each: a player whose history we download appears in every
+one of those games, so a seed who one-tricks a champion used to supply up to half of that
+champion's games. 20 games from 5x as many players costs the same API calls but spreads
+the data across far more people. (export_site.py also caps each player's influence.)
 
 In PyCharm, put the step and options (e.g. `matches --limit 3000`) in the
 Run Configuration's "Parameters" field.
@@ -63,13 +68,13 @@ def update_items(conn):
 
 
 # ------------------------------------------------------------------ step 1
-def collect_players(client, conn, per_division=200):
+def collect_players(client, conn, per_division=1000):
     """
     Iron IV through Diamond I: downloads enough pages to have per_division players,
     then marks a random per_division of them as 'sampled'.
     Master/GM/Challenger: downloads each ladder (and saves the JSON file as before),
     then samples per_division players from each.
-    About 31 API calls in total.
+    About 5 pages (calls) per division at 1,000 players, ~150 API calls in total.
     """
     update_champions(conn)
 
@@ -97,7 +102,7 @@ def collect_players(client, conn, per_division=200):
 
 
 # ------------------------------------------------------------------ step 2
-def query_match_ids(client, conn, days=14, count=100, refresh_after_days=None):
+def query_match_ids(client, conn, days=14, count=20, refresh_after_days=None):
     """
     For each sampled player, gets up to `count` ranked solo matches from the last
     `days` days and queues them, labeled with the player's tier. Players are
@@ -191,7 +196,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="League data collection")
     ap.add_argument("step", choices=["players", "mark-stale", "ids", "matches", "status",
                                      "champions", "items", "backfill-damage", "timelines", "import-ids"])
-    ap.add_argument("--per-division", type=int, default=200, help="players sampled per division (players step)")
+    ap.add_argument("--per-division", type=int, default=1000, help="players sampled per division (players step)")
+    ap.add_argument("--per-player", type=int, default=20,
+                    help="ids step: most recent match IDs taken from each player (fewer = more variety)")
     ap.add_argument("--days", type=int, default=14, help="only matches from the last N days (ids step)")
     ap.add_argument("--refresh-days", type=int, default=None,
                     help="ids step: also re-fetch players last fetched more than N days ago")
@@ -221,7 +228,8 @@ def main(argv=None):
             if args.step == "players":
                 collect_players(client, conn, args.per_division)
             elif args.step == "ids":
-                query_match_ids(client, conn, days=args.days, refresh_after_days=args.refresh_days)
+                query_match_ids(client, conn, days=args.days, count=args.per_player,
+                                refresh_after_days=args.refresh_days)
             elif args.step == "matches":
                 fetch_matches(client, conn, limit=args.limit, keep_raw=not args.no_raw,
                               timelines=not args.no_timelines)
