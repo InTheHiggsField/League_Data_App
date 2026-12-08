@@ -23,6 +23,7 @@
   const MIN_BLIND_WR = 0.48;
   // How many champions per role get the "Best pick" badge (highest bad-matchup winrate).
   const BEST_PICKS = 5;
+  const HIGH_CONF = T => T.high || 1067;   // games for "High confidence" (set in export_site.py)
   const ROLES = [["top", "Top"], ["jungle", "Jungle"], ["mid", "Mid"], ["bot", "Bot"], ["support", "Support"]];
   const T = D ? D.thresholds : {};
   const $ = (id) => document.getElementById(id);
@@ -36,7 +37,7 @@
   // Kept in the URL (#role=mid&tier=all&mode=counter&enemy=238, or ...&champ=103 for a
   // champion profile) so a view can be bookmarked, shared, and reached with the back button.
   const COMPS = [["gen", "General"], ["ad", "vs AD-heavy"], ["ap", "vs AP-heavy"], ["mixed", "vs Mixed"]];
-  const state = { role: "mid", tier: "all", mode: "first", enemy: null, champ: null, comp: "gen", bestFirst: false };
+  const state = { role: "mid", tier: "all", mode: "first", enemy: null, champ: null, comp: "gen", bestFirst: false, highOnly: false };
   function readHash() {
     const h = new URLSearchParams(location.hash.slice(1));
     if (ROLES.some(([r]) => r === h.get("role"))) state.role = h.get("role");
@@ -46,12 +47,14 @@
     state.champ = h.get("champ") ? Number(h.get("champ")) : null;
     state.comp = COMPS.some(([c]) => c === h.get("comp")) ? h.get("comp") : "gen";
     state.bestFirst = h.get("sort") === "best";
+    state.highOnly = h.get("conf") === "high";
   }
   function hashFor(extra = {}) {
     const s = { ...state, ...extra };
     const h = new URLSearchParams({ role: s.role, tier: s.tier, mode: s.mode });
     if (s.enemy) h.set("enemy", s.enemy);
     if (s.bestFirst) h.set("sort", "best");
+    if (s.highOnly) h.set("conf", "high");
     if (s.champ) { h.set("champ", s.champ); if (s.comp !== "gen") h.set("comp", s.comp); }
     return "#" + h.toString();
   }
@@ -93,9 +96,21 @@
     const wr = wins / games, [lo, hi] = wilson(wins, games);
     return `<td class="num ${wrClass(wr)}" title="95% range: ${pct(lo)} – ${pct(hi)}">${pct(wr)}</td>`;
   }
+  // Confidence in a winrate: the 95% margin of error from the number of games.
+  //   High confidence: HIGH_CONF+ games (margin ±3% or better)
+  //   Low confidence:  fewer (between ±3% and ±4%, since the site's minimum is 600 games)
+  function margin(wins, games) { const [lo, hi] = wilson(wins, games); return (hi - lo) / 2; }
+  function isHigh(games) { return games >= HIGH_CONF(T); }
+  function confBadge(games, wins) {
+    const m = margin(wins, games), high = isHigh(games);
+    const tip = `${games.toLocaleString()} games: the true winrate is within ±${pct(m)} of what's shown (95% confidence). ` +
+      `High confidence means ${HIGH_CONF(T).toLocaleString()}+ games (±3% or better).`;
+    return `<span class="badge ${high ? "conf-high" : "conf-low"}" title="${esc(tip)}">${high ? "High" : "Low"} confidence</span>`;
+  }
+  // Kept for the build tabs, which have their own (smaller) minimum.
   function smallBadge(games) {
-    return games < T.small
-      ? `<span class="badge small-sample" title="Fewer than ${T.small} games recorded">Small sample size</span>` : "";
+    return games < 500
+      ? `<span class="badge small-sample" title="Fewer than 500 games with build data">Small sample size</span>` : "";
   }
   // Warning for combos where one player made a big share of the games.
   function onePlayerText(c) {
@@ -113,7 +128,7 @@
   }
   function champCell(id, games, extra = "") {
     const c = comboCache && comboCache.get(id);
-    return `<td><div class="champ"><a class="champ-link" href="${profileHref(id)}" title="Open ${esc(champ(id).name)}'s profile">${icon(id)}<span class="name">${esc(champ(id).name)}</span></a>${extra}${smallBadge(games)}${oneBadge(c)}</div></td>`;
+    return `<td><div class="champ"><a class="champ-link" href="${profileHref(id)}" title="Open ${esc(champ(id).name)}'s profile">${icon(id)}<span class="name">${esc(champ(id).name)}</span></a>${extra}${c ? confBadge(c.games, c.wins) : ""}${oneBadge(c)}</div></td>`;
   }
   function champChip(id, inner) {
     return `<a class="chip" href="${profileHref(id)}" title="Open ${esc(champ(id).name)}'s profile">${icon(id)}${inner}</a>`;
@@ -134,7 +149,7 @@
   function renderFirst() {
     const combos = combosById();
     const matchups = roleData().matchups;
-    const pool = [...combos.values()].filter((c) => c.wr > MIN_BLIND_WR && c.safe != null);
+    let pool = [...combos.values()].filter((c) => c.wr > MIN_BLIND_WR && c.safe != null);
     const hidden = combos.size - pool.length;
 
     // Where the spread sits, not just how wide it is:
@@ -142,8 +157,11 @@
     //           the worst sixth), so a high winrate and a low spread both push it up.
     //   fav   = share of matchups expected to be above 50%, treating matchup winrates as
     //           spread out around the champion's winrate (normal curve, width = spread).
+    //   floor uses the LOW end of the winrate's 95% range, so a champion with fewer games
+    //   (wider range) is scored more cautiously instead of being rewarded for a lucky streak.
     for (const c of pool) {
-      c.floor = c.wr - c.safe;
+      c.wrLow = wilson(c.wins, c.games)[0];
+      c.floor = c.wrLow - c.safe;
       c.fav = c.safe > 0 ? normCdf((c.wr - 0.5) / c.safe) : (c.wr > 0.5 ? 1 : 0);
     }
     // "Best pick": the BEST_PICKS champions with the highest bad-matchup winrate.
@@ -156,6 +174,10 @@
     else pool.sort((a, b) => a.safe - b.safe || b.wr - a.wr);
     $("best-toggle").setAttribute("aria-pressed", state.bestFirst);
     $("best-toggle").textContent = state.bestFirst ? "★ Best picks first (on)" : "★ Show best picks first";
+    $("conf-toggle").setAttribute("aria-pressed", state.highOnly);
+    $("conf-toggle").textContent = state.highOnly ? "✓ High confidence only (on)" : "High confidence only";
+    const lowHidden = state.highOnly ? pool.filter((c) => !isHigh(c.games)).length : 0;
+    if (state.highOnly) pool = pool.filter((c) => isHigh(c.games));
 
     const rows = pool.map((c, i) => {
       const worst = matchups.filter((m) => m[0] === c.id)
@@ -169,17 +191,18 @@
         ${champCell(c.id, c.games, c.best ? '<span class="badge best">Best pick</span>' : "")}
         ${wrCell(c.wins, c.games)}
         <td class="num" title="Point estimate ±${pct(c.spread)} across ${c.k} lane opponents">±${pct(c.safe)}</td>
-        <td class="num floor" title="Winrate minus spread: roughly how it does in one of its harder matchups">${pct(c.floor)}</td>
+        <td class="num" title="True winrate is within this of the shown winrate (95% confidence)">±${pct(margin(c.wins, c.games))}</td>
+        <td class="num floor" title="Low end of the winrate's 95% range (${pct(c.wrLow)}) minus spread: a cautious estimate of how it does in one of its harder matchups">${pct(c.floor)}</td>
         <td class="num" title="Share of matchups expected to be above 50%">${pct(c.fav, 0)}</td>
         <td class="num" title="${gamesTitle(c)}">${c.raw.toLocaleString()}</td>
         <td><div class="chips">${chips}</div></td>
       </tr>`;
     });
     $("first-body").innerHTML = rows.join("") ||
-      `<tr><td colspan="8" class="muted">No ${state.role} champion is above ${pct(MIN_BLIND_WR, 0)} with ${T.combo}+ games in this rank group yet.</td></tr>`;
-    $("first-note").textContent = hidden
+      `<tr><td colspan="9" class="muted">No ${state.role} champion is above ${pct(MIN_BLIND_WR, 0)} with ${T.combo}+ games in this rank group yet.</td></tr>`;
+    $("first-note").textContent = (lowHidden ? `${lowHidden} low-confidence champion${lowHidden === 1 ? "" : "s"} hidden. ` : "") + (hidden
       ? `${hidden} other ${state.role} champion${hidden === 1 ? "" : "s"} with ${T.combo}+ games ${hidden === 1 ? "is" : "are"} hidden for being at or below ${pct(MIN_BLIND_WR, 0)} winrate.`
-      : "";
+      : "");
   }
 
   // ----------------------------------------------------- counter picking
@@ -272,7 +295,7 @@
 
     input.value = champ(enemy.id).name;
     card.hidden = false;
-    card.innerHTML = `<a href="${profileHref(enemy.id)}" title="Open ${esc(champ(enemy.id).name)}'s profile">${icon(enemy.id)}</a><div><div class="title"><a class="plain-link" href="${profileHref(enemy.id)}">${esc(champ(enemy.id).name)}</a> ${smallBadge(enemy.games)}${oneBadge(enemy)}</div>
+    card.innerHTML = `<a href="${profileHref(enemy.id)}" title="Open ${esc(champ(enemy.id).name)}'s profile">${icon(enemy.id)}</a><div><div class="title"><a class="plain-link" href="${profileHref(enemy.id)}">${esc(champ(enemy.id).name)}</a> ${confBadge(enemy.games, enemy.wins)}${oneBadge(enemy)}</div>
       <div class="muted small">${state.role} · ${pct(enemy.wr)} winrate · ${enemy.games.toLocaleString()} games · ${esc(D.groups[state.tier].label)}</div></div>`;
 
     const rows = roleData().matchups.filter((m) => m[1] === enemy.id)
@@ -359,7 +382,7 @@
       <div class="profile-head">
         <div class="portrait">${icon(id)}</div>
         <div class="head-main">
-          <div class="title">${name} ${smallBadge(c.games)}${oneBadge(c)}</div>
+          <div class="title">${name} ${confBadge(c.games, c.wins)}${oneBadge(c)}</div>
           <div class="role-pills">${roleLinks}</div>
           <div class="stat-row">
             <div class="stat"><span class="stat-val ${wrClass(c.wr)}" title="95% range: ${pct(lo)} – ${pct(hi)}">${pct(c.wr)}</span><span class="stat-label">Winrate</span></div>
@@ -452,7 +475,7 @@
 
       const sk = s.skill[0];
       body = `
-        ${s.n < T.small ? `<p>${smallBadge(s.n)} <span class="muted small">${s.n} games with build data</span></p>` : ""}
+        ${s.n < 500 ? `<p>${smallBadge(s.n)} <span class="muted small">${s.n} games with build data</span></p>` : ""}
         <div class="build-grid">
           <div class="build-block"><div class="field-label">Starting items</div>
             ${s.start.map((st) => `<div class="start-row">${st[0].map((it) => itemIcon(it)).join("")}
@@ -517,6 +540,9 @@
     state.mode = b.dataset.mode; state.champ = null; writeHash(); render();
     if (state.mode === "counter" && state.enemy == null) input.focus();
   });
+  $("conf-toggle").addEventListener("click", () => {
+    state.highOnly = !state.highOnly; writeHash(); renderFirst();
+  });
   $("best-toggle").addEventListener("click", () => {
     state.bestFirst = !state.bestFirst; writeHash(); renderFirst();
   });
@@ -530,8 +556,9 @@
   });
 
   $("rules").textContent =
-    `Only champion + role combos with ${T.combo}+ recorded games are shown; under ${T.small} games is marked ` +
-    `"small sample size". Each player counts for at most ${T.player_cap} games per champion and role, so one-tricks ` +
+    `Only champion + role combos with ${T.combo}+ games are shown (winrate within about ±4%). ` +
+    `"High confidence" means ${HIGH_CONF(T).toLocaleString()}+ games (within ±3%); "Low confidence" means fewer. ` +
+    `Each player counts for at most ${T.player_cap} games per champion and role, so one-tricks ` +
     `can't dominate a champion's numbers. "Mostly one player" marks champions where one person played ` +
     `${pct(T.one_player || 1, 0)}+ of the games: that data is too small a sample to trust. ` +
     `Winrates count the whole game: the match data says which team won, not who won the lane.`;

@@ -32,10 +32,12 @@ import sqlite3
 import time
 from collections import Counter, defaultdict
 
-MIN_COMBO_GAMES = 100      # champion+role combos below this are not shown at all
-SMALL_SAMPLE_GAMES = 500   # combos below this get a "small sample size" badge (done in the site)
+MIN_COMBO_GAMES = 600      # champion+role combos below this are not shown at all
+                           # (600 games = winrate known to within about ±4% at 95% confidence)
+HIGH_CONFIDENCE_GAMES = 1067  # at or above: "High confidence" (±3% or better); below: "Low confidence"
+                              # from n = 1.96^2 * p(1-p) / E^2 with p = 0.5, E = 0.03
 MIN_MATCHUP_GAMES = 50     # a single lane matchup needs this many games to be listed
-MIN_BUILD_GAMES = MIN_COMBO_GAMES  # games with a timeline needed before a build is shown
+MIN_BUILD_GAMES = 100      # games with a timeline needed before a build is shown
                                    # (per champion + role + rank group + enemy comp type)
 STARTER_SECONDS = 90       # purchases in the first 90 seconds count as starting items
 MIN_OPTION_GAMES = 10      # an item / path / boots option needs this many games to be listed
@@ -225,7 +227,7 @@ def export(db_path="league.db", out_path="docs/data.js", patches_arg=None):
     data = {
         "generated": time.strftime("%Y-%m-%d %H:%M"),
         "patches": patches,
-        "thresholds": {"combo": MIN_COMBO_GAMES, "small": SMALL_SAMPLE_GAMES, "matchup": MIN_MATCHUP_GAMES,
+        "thresholds": {"combo": MIN_COMBO_GAMES, "high": HIGH_CONFIDENCE_GAMES, "matchup": MIN_MATCHUP_GAMES,
                        "player_cap": PLAYER_CAP, "one_player": ONE_PLAYER_SHARE},
         "champions": {str(c): champions[c] for c in sorted(used)},
         "groups": groups,

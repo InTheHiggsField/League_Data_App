@@ -523,3 +523,8 @@ td.floor { font-family: var(--serif); font-size: 16px; color: #3a230d; }
   background: #f4d9b8; border: 2px solid #a8452a; border-radius: 3px;
 }
 .warn-box strong { color: #8f2f14; }
+
+/* Confidence badges + toolbar spacing */
+.badge.conf-high { color: #f2fff2; background: linear-gradient(#4f9b47, #2d6a28); border: 1px solid #1d4a1a; }
+.badge.conf-low  { color: #5a3a06; background: #f3dfae; border: 1px solid #b08a3c; }
+.table-tools { gap: 8px; }
