@@ -200,3 +200,47 @@ def parse_timeline(timeline_json):
                 b["skills"] += SKILL_KEYS.get(e.get("skillSlot"), "?")
 
     return list(builds.values())
+
+
+# ------------------------------------------------------- per-minute snapshots
+FRAME_MINUTES = (5, 10, 15, 20, 25, 30, 35, 40)   # snapshots kept as table rows
+# (every minute is still in raw_timelines, so finer detail can be parsed later)
+
+
+def parse_frames(timeline_json, minutes=FRAME_MINUTES):
+    """
+    Per-player snapshots from the timeline's one-minute frames, at each minute in
+    `minutes` plus the last frame of the game. Used for scaling / power-spike stats.
+
+    Returns a list of dicts: match_id, puuid, minute, total_gold, current_gold, xp,
+    level, cs, jungle_cs, dmg_to_champs, dmg_taken, ad, ap, armor, mr, health_max,
+    ability_haste. Returns [] if the timeline isn't usable.
+    """
+    if not timeline_json or "info" not in timeline_json:
+        return []
+    info = timeline_json["info"]
+    frames = info.get("frames") or []
+    if not frames:
+        return []
+    ids = {p["participantId"]: p.get("puuid") for p in (info.get("participants") or [])}
+    if not ids:
+        ids = {i: pu for i, pu in enumerate(timeline_json.get("metadata", {}).get("participants", []), 1)}
+    match_id = timeline_json.get("metadata", {}).get("matchId")
+    wanted = {m: m for m in minutes if m < len(frames)}
+    wanted[len(frames) - 1] = len(frames) - 1          # final frame (end of game)
+    rows = []
+    for idx in sorted(wanted):
+        for pid, pf in (frames[idx].get("participantFrames") or {}).items():
+            cs_ = pf.get("championStats") or {}
+            ds = pf.get("damageStats") or {}
+            rows.append({
+                "match_id": match_id, "puuid": ids.get(int(pid)), "minute": idx,
+                "total_gold": pf.get("totalGold"), "current_gold": pf.get("currentGold"),
+                "xp": pf.get("xp"), "level": pf.get("level"),
+                "cs": pf.get("minionsKilled"), "jungle_cs": pf.get("jungleMinionsKilled"),
+                "dmg_to_champs": ds.get("totalDamageDoneToChampions"), "dmg_taken": ds.get("totalDamageTaken"),
+                "ad": cs_.get("attackDamage"), "ap": cs_.get("abilityPower"),
+                "armor": cs_.get("armor"), "mr": cs_.get("magicResist"),
+                "health_max": cs_.get("healthMax"), "ability_haste": cs_.get("abilityHaste"),
+            })
+    return rows

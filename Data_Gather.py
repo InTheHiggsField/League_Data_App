@@ -4,9 +4,12 @@ without losing progress or wasting API calls.
 
     python Data_Gather.py players                 # 1. sample ~200 players from every division, Iron IV -> Challenger
     python Data_Gather.py mark-stale              #    (once) skip the old June match IDs that have no tier
-    python Data_Gather.py ids                   # 2. last 14 days of solo-queue match IDs for each sampled player
-    python Data_Gather.py matches --limit 3000    # 3. download + parse queued matches (and their timelines)
-    python Data_Gather.py timelines --limit 3000  #    timelines for matches stored before timelines were collected
+    python Data_Gather.py ids                     # 2. new match IDs from the 5,000 players checked longest ago
+                                                  #    (round-robin: run nightly and it cycles through everyone)
+    python Data_Gather.py matches     # 3. download + parse queued matches (and their timelines)
+    python Data_Gather.py timelines   #    timelines for matches stored before timelines were collected
+    python Data_Gather.py backfill-frames --limit 3000  # re-download timelines of stored matches (newest first)
+                                                  #    to keep the full timeline + per-minute snapshots
     python Data_Gather.py status                  # progress per tier
     python Data_Gather.py items                   # item list from Data Dragon -> items table (no API key)
     python Data_Gather.py backfill-damage         # damage columns for stored matches, from raw JSON (no API)
@@ -23,6 +26,13 @@ Run Configuration's "Parameters" field.
 
 Rate limits are handled by riot_client.RiotClient. Leave it to the client and
 don't add sleeps here.
+
+Here is a general idea of what the data pipeline looks like:
+We first search through players and pick up new ones to add to our pool from each league
+Then we mark any accounts that we have pulled recently as "stale" so we don't waste API calls
+then we take said ids and find the players that correspond with said IDs
+from players we pull match ids and then we use the match ids to get our data
+
 """
 
 import argparse
@@ -33,7 +43,7 @@ import time
 import requests
 
 import db
-from parse import parse_match, parse_timeline
+from parse import parse_match, parse_timeline, parse_frames
 from riot_client import RiotClient, RiotAuthError
 
 LEAGUE_FILES = {"CHALLENGER": "challengerleagues.json",
@@ -102,24 +112,26 @@ def collect_players(client, conn, per_division=1000):
 
 
 # ------------------------------------------------------------------ step 2
-def query_match_ids(client, conn, days=14, count=20, refresh_after_days=None):
+def query_match_ids(client, conn, players=5000, days=14, count=20):
     """
-    For each sampled player, gets up to `count` ranked solo matches from the last
-    `days` days and queues them, labeled with the player's tier. Players are
-    visited tier by tier in turn, so stopping early still gives every tier some data.
+    Round-robin refresh of the player pool. Each run takes the `players` sampled players
+    whose IDs were checked longest ago (never-checked first) and asks Riot only for games
+    played SINCE that player's last check (at most `days` back), up to `count` per player.
+    No overlap with earlier runs, so no wasted calls. 5,000 players is about 1.7 hours on
+    a dev key; run it nightly and the whole pool (~30,000) is revisited about every 6 nights.
     """
-    older = refresh_after_days * 86400 if refresh_after_days else None
-    players = db.players_needing_ids(conn, older)
-    start_time = int(time.time()) - days * 86400
-    print(f"{len(players)} players to fetch match IDs for (matches since {days} days ago)")
+    pool = db.players_to_refresh(conn, players)
+    now = int(time.time())
+    print(f"{len(pool)} players to check (least recently checked first)")
     total = 0
-    for i, (puuid, tier, division) in enumerate(players, 1):
+    for i, (puuid, tier, division, last) in enumerate(pool, 1):
+        start_time = max(last or 0, now - days * 86400)
         ids = client.get_match_ids(puuid, count=count, queue=420, start_time=start_time)
         total += db.enqueue_match_ids(conn, ids, puuid, tier, division)
         db.mark_ids_fetched(conn, puuid)
         conn.commit()
-        if i % 50 == 0 or i == len(players):
-            print(f"  {i}/{len(players)} players, {total} new matches queued")
+        if i % 100 == 0 or i == len(pool):
+            print(f"  {i}/{len(pool)} players, {total} new matches queued")
 
 
 def import_match_id_file(conn, path="matchID.txt"):
@@ -131,9 +143,32 @@ def import_match_id_file(conn, path="matchID.txt"):
 
 
 # ------------------------------------------------------------------ step 3
-def fetch_timeline(client, conn, match_id):
-    """One timeline call; stores purchase order, sales and skill order for all 10 players."""
-    db.save_timeline(conn, match_id, parse_timeline(client.get_timeline(match_id)))
+def fetch_timeline(client, conn, match_id, keep_raw=True):
+    """
+    One timeline call. Stores purchase order, sales and skill order (builds), per-minute
+    snapshots (frames), and, with keep_raw, the whole timeline compressed (~85 KB), so
+    nothing in it is thrown away.
+    """
+    tl = client.get_timeline(match_id)
+    db.save_timeline(conn, match_id, parse_timeline(tl), parse_frames(tl), tl if (tl and keep_raw) else None)
+
+
+def backfill_frames(client, conn, limit=None, commit_every=20):
+    """
+    Re-downloads timelines for stored matches from before raw timelines were kept
+    (newest first, alternating tiers), so they get frames and a full raw copy too.
+    1 API call per match.
+    """
+    todo = db.matches_needing_raw_timelines(conn, limit)
+    print(f"{len(todo)} matches to re-download timelines for")
+    for i, match_id in enumerate(todo, 1):
+        fetch_timeline(client, conn, match_id)
+        if i % commit_every == 0:
+            conn.commit()
+        if i % 100 == 0:
+            print(f"  {i}/{len(todo)} timelines ({client.request_count} requests this run)")
+    conn.commit()
+    print(f"finished {len(todo)} timelines")
 
 
 def fetch_matches(client, conn, limit=None, keep_raw=True, timelines=True, commit_every=20):
@@ -157,7 +192,7 @@ def fetch_matches(client, conn, limit=None, keep_raw=True, timelines=True, commi
             db.set_match_status(conn, match_id, "done")
             m = parsed["match"]
             if timelines and not m["is_remake"] and m["queue_id"] == 420:
-                fetch_timeline(client, conn, match_id)
+                fetch_timeline(client, conn, match_id, keep_raw)
         done += 1
         if done % commit_every == 0:
             conn.commit()
@@ -189,19 +224,27 @@ def status(conn):
     for r in rows:
         print(f"{r['tier']:<12}{r['sampled_players']:>9}{r['players_done']:>10}"
               f"{r['matches_pending']:>10}{r['solo_games_stored']:>8}{r['with_timeline']:>11}")
+    raw = conn.execute("SELECT COUNT(*) FROM raw_timelines").fetchone()[0]
+    oldest = conn.execute("SELECT MIN(ids_fetched_at), MAX(ids_fetched_at) FROM players WHERE sampled = 1").fetchone()
+    print(f"\nfull timelines kept (raw + per-minute frames): {raw}")
+    if oldest[0]:
+        print(f"player pool: oldest check {time.strftime('%Y-%m-%d', time.localtime(oldest[0]))}, "
+              f"newest {time.strftime('%Y-%m-%d', time.localtime(oldest[1]))}")
 
 
 # -------------------------------------------------------------------- main
 def main(argv=None):
     ap = argparse.ArgumentParser(description="League data collection")
     ap.add_argument("step", choices=["players", "mark-stale", "ids", "matches", "status",
-                                     "champions", "items", "backfill-damage", "timelines", "import-ids"])
+                                     "champions", "items", "backfill-damage", "timelines", "backfill-frames",
+                                     "import-ids"])
     ap.add_argument("--per-division", type=int, default=1000, help="players sampled per division (players step)")
     ap.add_argument("--per-player", type=int, default=20,
                     help="ids step: most recent match IDs taken from each player (fewer = more variety)")
-    ap.add_argument("--days", type=int, default=14, help="only matches from the last N days (ids step)")
-    ap.add_argument("--refresh-days", type=int, default=None,
-                    help="ids step: also re-fetch players last fetched more than N days ago")
+    ap.add_argument("--players", type=int, default=5000,
+                    help="ids step: how many players to check this run (least recently checked first)")
+    ap.add_argument("--days", type=int, default=14,
+                    help="ids step: never look back further than N days (for players never checked)")
     ap.add_argument("--limit", type=int, default=None, help="max matches to download this run")
     ap.add_argument("--no-raw", action="store_true", help="don't keep compressed raw match JSON")
     ap.add_argument("--no-timelines", action="store_true",
@@ -228,13 +271,14 @@ def main(argv=None):
             if args.step == "players":
                 collect_players(client, conn, args.per_division)
             elif args.step == "ids":
-                query_match_ids(client, conn, days=args.days, count=args.per_player,
-                                refresh_after_days=args.refresh_days)
+                query_match_ids(client, conn, players=args.players, days=args.days, count=args.per_player)
             elif args.step == "matches":
                 fetch_matches(client, conn, limit=args.limit, keep_raw=not args.no_raw,
                               timelines=not args.no_timelines)
             elif args.step == "timelines":
                 backfill_timelines(client, conn, limit=args.limit)
+            elif args.step == "backfill-frames":
+                backfill_frames(client, conn, limit=args.limit)
     except RiotAuthError as e:
         print(f"API key rejected ({e.status}). Dev keys expire every 24h - "
               f"get a new one at developer.riotgames.com and put it in api_key.txt.")

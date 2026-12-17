@@ -15,6 +15,10 @@ Tables (raw data, filled in by Data_Gather.py)
   timelines     - which matches have had their timeline fetched ('done' / 'missing')
   builds        - one row per player per match from the timeline: every item purchase with
                   its time (in order), items sold, and skill level-up order
+  frames        - per-player snapshots from the timeline at minutes 5, 10, ... 40 and game end:
+                  gold, XP, level, CS, damage, and key stats (AD, AP, armor, MR, health, haste)
+  raw_timelines - zlib-compressed full timeline JSON (~85 KB each), so nothing in it is lost:
+                  every minute of every player, kills with positions, objectives, wards...
 
 Views (readable summaries; open these in DB Browser). Every view leaves out
 remakes and only uses ranked solo/duo (queue 420). They update on their own as
@@ -146,6 +150,32 @@ CREATE TABLE IF NOT EXISTS builds (
     sold       TEXT,                 -- JSON [[item_id, seconds], ...]
     skills     TEXT,                 -- skill level-up order, e.g. 'QEWQQRQWQW...'
     PRIMARY KEY (match_id, puuid)
+);
+
+CREATE TABLE IF NOT EXISTS frames (
+    match_id       TEXT,
+    puuid          TEXT,
+    minute         INTEGER,          -- 5, 10, ... 40, or the last minute of the game
+    total_gold     INTEGER,
+    current_gold   INTEGER,
+    xp             INTEGER,
+    level          INTEGER,
+    cs             INTEGER,
+    jungle_cs      INTEGER,
+    dmg_to_champs  INTEGER,          -- cumulative damage to champions so far
+    dmg_taken      INTEGER,
+    ad             INTEGER,
+    ap             INTEGER,
+    armor          INTEGER,
+    mr             INTEGER,
+    health_max     INTEGER,
+    ability_haste  INTEGER,
+    PRIMARY KEY (match_id, puuid, minute)
+);
+
+CREATE TABLE IF NOT EXISTS raw_timelines (
+    match_id  TEXT PRIMARY KEY,
+    data      BLOB                   -- zlib(json)
 );
 
 CREATE TABLE IF NOT EXISTS raw_matches (
@@ -451,8 +481,21 @@ def backfill_damage(conn, batch=1000):
 
 
 # ---------------------------------------------------------------- timelines
-def save_timeline(conn, match_id, builds):
-    """builds = parse.parse_timeline() output, or None if the timeline was missing/unusable."""
+def save_timeline(conn, match_id, builds, frames=None, raw=None):
+    """
+    builds = parse.parse_timeline() output, or None if the timeline was missing/unusable.
+    frames = parse.parse_frames() output. raw = the full timeline JSON, kept compressed.
+    """
+    if frames:
+        conn.execute("DELETE FROM frames WHERE match_id=?", (match_id,))
+        conn.executemany("""INSERT OR REPLACE INTO frames (match_id, puuid, minute, total_gold, current_gold, xp,
+                            level, cs, jungle_cs, dmg_to_champs, dmg_taken, ad, ap, armor, mr, health_max, ability_haste)
+                            VALUES (:match_id,:puuid,:minute,:total_gold,:current_gold,:xp,:level,:cs,:jungle_cs,
+                                    :dmg_to_champs,:dmg_taken,:ad,:ap,:armor,:mr,:health_max,:ability_haste)""",
+                         [dict(f, match_id=match_id) for f in frames])
+    if raw is not None:
+        conn.execute("INSERT OR REPLACE INTO raw_timelines (match_id, data) VALUES (?, ?)",
+                     (match_id, zlib.compress(json.dumps(raw, separators=(",", ":")).encode(), 9)))
     conn.execute("DELETE FROM builds WHERE match_id=?", (match_id,))
     if builds:
         conn.executemany("INSERT INTO builds (match_id, puuid, purchases, sold, skills) VALUES (?,?,?,?,?)",
@@ -460,6 +503,29 @@ def save_timeline(conn, match_id, builds):
                            json.dumps(b["sold"], separators=(",", ":")), b["skills"]) for b in builds])
     conn.execute("INSERT OR REPLACE INTO timelines (match_id, status, fetched_at) VALUES (?,?,?)",
                  (match_id, "done" if builds else "missing", int(time.time())))
+
+
+def matches_needing_raw_timelines(conn, limit=None):
+    """
+    Real games whose timeline was fetched before raw timelines / frames were kept,
+    newest first, alternating between tiers. Used by the backfill-frames step.
+    """
+    q = """SELECT match_id FROM (
+               SELECT m.match_id, m.tier,
+                      ROW_NUMBER() OVER (PARTITION BY m.tier ORDER BY m.game_creation DESC) AS rn
+               FROM matches m
+               JOIN timelines t ON t.match_id = m.match_id AND t.status = 'done'
+               LEFT JOIN raw_timelines r ON r.match_id = m.match_id
+               WHERE r.match_id IS NULL AND m.is_remake = 0 AND m.queue_id = 420)
+           ORDER BY rn, tier"""
+    if limit:
+        q += f" LIMIT {int(limit)}"
+    return [r[0] for r in conn.execute(q)]
+
+
+def load_raw_timeline(conn, match_id):
+    row = conn.execute("SELECT data FROM raw_timelines WHERE match_id=?", (match_id,)).fetchone()
+    return json.loads(zlib.decompress(row[0])) if row else None
 
 
 def matches_needing_timelines(conn, limit=None):
@@ -507,6 +573,21 @@ def sample_players(conn, tier, division, n):
         conn.commit()
     return conn.execute("SELECT COUNT(*) FROM players WHERE tier=? AND division IS ? AND sampled=1",
                         (tier, division)).fetchone()[0]
+
+
+def players_to_refresh(conn, limit):
+    """
+    Round-robin over the whole player pool: the `limit` sampled players whose match IDs
+    were checked longest ago (never-checked players first). Returns
+    (puuid, tier, division, last_checked_epoch_or_None) rows. Running this every night
+    cycles through everyone, so the queue never runs dry and no small group of
+    players dominates the data.
+    """
+    q = """SELECT puuid, tier, division, ids_fetched_at FROM players
+           WHERE sampled = 1
+           ORDER BY ids_fetched_at IS NOT NULL, ids_fetched_at, RANDOM()
+           LIMIT ?"""
+    return [tuple(r) for r in conn.execute(q, (int(limit),))]
 
 
 def players_needing_ids(conn, older_than_seconds=None):
