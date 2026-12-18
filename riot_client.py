@@ -141,6 +141,9 @@ class RiotClient:
         self.app_limiters = {}     # host -> RateLimiter
         self.method_limiters = {}  # (host, method) -> RateLimiter
         self.request_count = 0
+        # Optional callback, called with (method, path, params, json) for every successful
+        # response. Data_Gather.py uses it to archive responses in the `unorganized` table.
+        self.on_response = None
 
     # ------------------------------------------------------------------ core
     def _limiters_for(self, host, method):
@@ -188,7 +191,13 @@ class RiotClient:
             self._update_from_headers(app, meth, r.headers)
 
             if r.status_code == 200:
-                return r.json()
+                data = r.json()
+                if self.on_response is not None:
+                    try:
+                        self.on_response(method, path, params, data)
+                    except Exception as e:          # archiving must never stop collection
+                        print(f"  [archive] {e}")
+                return data
             if r.status_code == 404:
                 return None
             if r.status_code in (401, 403):
@@ -225,6 +234,11 @@ class RiotClient:
         host = PLATFORM_HOST.format(platform=self.platform)
         path = f"/lol/league/v4/entries/{queue}/{tier.upper()}/{division.upper()}"
         return self.get(host, path, method="league-entries", params={"page": page}) or []
+
+    def get_league_by_puuid(self, puuid):
+        """A player's current ranked entries (one per queue), e.g. tier GOLD, rank II."""
+        host = PLATFORM_HOST.format(platform=self.platform)
+        return self.get(host, f"/lol/league/v4/entries/by-puuid/{puuid.strip()}", method="league-by-puuid") or []
 
     def get_match_ids(self, puuid, start=0, count=100, queue=420, start_time=None):
         """queue=420 is ranked solo/duo (440 is flex). start_time is epoch seconds."""

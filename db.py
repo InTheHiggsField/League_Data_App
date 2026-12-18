@@ -17,6 +17,11 @@ Tables (raw data, filled in by Data_Gather.py)
                   its time (in order), items sold, and skill level-up order
   frames        - per-player snapshots from the timeline at minutes 5, 10, ... 40 and game end:
                   gold, XP, level, CS, damage, and key stats (AD, AP, armor, MR, health, haste)
+  unorganized   - every other API response we receive (ladder pages, match-ID lists, rank
+                  lookups), zlib-compressed, stored once per unique response, waiting to be
+                  sorted or used later. Matches and timelines live in raw_matches/raw_timelines.
+  ladder_sizes  - how many players are in each tier/division of the real ladder, used to
+                  weight "All ranks" stats by the real player population
   raw_timelines - zlib-compressed full timeline JSON (~85 KB each), so nothing in it is lost:
                   every minute of every player, kills with positions, objectives, wards...
 
@@ -35,6 +40,7 @@ new matches come in.
                                which number purchase it was (1st, 2nd...), minute, win
 """
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -173,6 +179,23 @@ CREATE TABLE IF NOT EXISTS frames (
     PRIMARY KEY (match_id, puuid, minute)
 );
 
+CREATE TABLE IF NOT EXISTS unorganized (
+    hash        TEXT PRIMARY KEY,       -- sha1 of method + path + params + response: identical responses stored once
+    method      TEXT,                   -- which endpoint, e.g. 'match-ids', 'league-entries'
+    path        TEXT,
+    params      TEXT,                   -- JSON
+    fetched_at  INTEGER,
+    data        BLOB                    -- zlib(json)
+);
+
+CREATE TABLE IF NOT EXISTS ladder_sizes (
+    tier         TEXT,
+    division     TEXT,
+    players      INTEGER,
+    measured_at  INTEGER,
+    PRIMARY KEY (tier, division)
+);
+
 CREATE TABLE IF NOT EXISTS raw_timelines (
     match_id  TEXT PRIMARY KEY,
     data      BLOB                   -- zlib(json)
@@ -186,7 +209,7 @@ CREATE TABLE IF NOT EXISTS raw_matches (
 
 # Columns added after the first version, so existing league.db files get upgraded.
 MIGRATIONS = {
-    "players": [("division", "TEXT"), ("sampled", "INTEGER DEFAULT 0")],
+    "players": [("division", "TEXT"), ("sampled", "INTEGER DEFAULT 0"), ("rank_checked_at", "INTEGER")],
     "match_queue": [("seed_puuid", "TEXT"), ("seed_tier", "TEXT"), ("seed_division", "TEXT")],
     "matches": [("tier", "TEXT"), ("division", "TEXT")],
     "participants": [("phys_dmg", "INTEGER"), ("magic_dmg", "INTEGER"), ("true_dmg", "INTEGER"),
@@ -575,15 +598,69 @@ def sample_players(conn, tier, division, n):
                         (tier, division)).fetchone()[0]
 
 
+# ------------------------------------------------------------- unorganized
+ARCHIVE_SKIP = {"match", "timeline"}      # already kept whole in raw_matches / raw_timelines
+
+
+def archive_response(conn, method, path, params, data):
+    """Keeps an API response in `unorganized`. Exact duplicates are ignored."""
+    if method in ARCHIVE_SKIP:
+        return
+    body = json.dumps(data, separators=(",", ":"), sort_keys=True)
+    p = json.dumps(params or {}, sort_keys=True)
+    h = hashlib.sha1(f"{method}|{path}|{p}|{body}".encode()).hexdigest()
+    conn.execute("INSERT OR IGNORE INTO unorganized (hash, method, path, params, fetched_at, data) VALUES (?,?,?,?,?,?)",
+                 (h, method, path, p, int(time.time()), zlib.compress(body.encode(), 9)))
+
+
+def load_unorganized(conn, method=None):
+    """Yields (method, path, params, fetched_at, data) from the archive, optionally for one endpoint."""
+    q, a = "SELECT method, path, params, fetched_at, data FROM unorganized", ()
+    if method:
+        q, a = q + " WHERE method = ?", (method,)
+    for m, pth, prm, t, d in conn.execute(q, a):
+        yield m, pth, json.loads(prm), t, json.loads(zlib.decompress(d))
+
+
+# ------------------------------------------------------------ ladder sizes
+def save_ladder_size(conn, tier, division, players):
+    conn.execute("INSERT OR REPLACE INTO ladder_sizes (tier, division, players, measured_at) VALUES (?,?,?,?)",
+                 (tier, division, players, int(time.time())))
+    conn.commit()
+
+
+def ladder_population(conn):
+    """{tier: players in that tier}, from the last `ladder-sizes` run ({} if never run)."""
+    return {t: n for t, n in conn.execute("SELECT tier, SUM(players) FROM ladder_sizes GROUP BY tier")}
+
+
+# ------------------------------------------------------------ rank refresh
+def update_player_rank(conn, puuid, entries):
+    """
+    entries = riot_client.get_league_by_puuid() output. Updates the player's solo-queue
+    tier/division so their new games get today's rank, and records when it was checked.
+    """
+    solo = next((e for e in entries if e.get("queueType") == "RANKED_SOLO_5x5"), None)
+    now = int(time.time())
+    if solo:
+        conn.execute("""UPDATE players SET tier=?, division=?, league_points=?, wins=?, losses=?, rank_checked_at=?
+                        WHERE puuid=?""",
+                     (solo.get("tier"), solo.get("rank"), solo.get("leaguePoints"), solo.get("wins"),
+                      solo.get("losses"), now, puuid))
+    else:
+        conn.execute("UPDATE players SET rank_checked_at=? WHERE puuid=?", (now, puuid))
+    return solo
+
+
 def players_to_refresh(conn, limit):
     """
     Round-robin over the whole player pool: the `limit` sampled players whose match IDs
     were checked longest ago (never-checked players first). Returns
-    (puuid, tier, division, last_checked_epoch_or_None) rows. Running this every night
+    (puuid, tier, division, ids_checked_epoch_or_None, rank_checked_epoch_or_None) rows. Running this every night
     cycles through everyone, so the queue never runs dry and no small group of
     players dominates the data.
     """
-    q = """SELECT puuid, tier, division, ids_fetched_at FROM players
+    q = """SELECT puuid, tier, division, ids_fetched_at, rank_checked_at FROM players
            WHERE sampled = 1
            ORDER BY ids_fetched_at IS NOT NULL, ids_fetched_at, RANDOM()
            LIMIT ?"""

@@ -95,6 +95,22 @@ def matchup_spread(matchups, z=1.0):
     return math.sqrt(true_var), math.sqrt(upper_var), k
 
 
+def tier_weights(games_by_tier, population, tiers):
+    """
+    Weights each rank so a rank group reflects the REAL ladder, not how many games we
+    happened to collect per rank. weight(tier) = (tier's share of players on the ladder)
+    / (tier's share of our games). Weights average 1 per game, so totals and the game
+    minimums stay about the same. All 1.0 if the ladder hasn't been measured yet
+    (`python Data_Gather.py ladder-sizes`).
+    """
+    tiers = [t for t in tiers if games_by_tier.get(t) and population.get(t)]
+    if not tiers:
+        return {}
+    games = sum(games_by_tier[t] for t in tiers)
+    pop = sum(population[t] for t in tiers)
+    return {t: (population[t] / pop) / (games_by_tier[t] / games) for t in tiers}
+
+
 def player_weights(per_player, cap=PLAYER_CAP):
     """
     Caps how much any single player can move a champion's numbers.
@@ -109,6 +125,14 @@ def player_weights(per_player, cap=PLAYER_CAP):
     half of an off-meta champion's games, e.g. one Neeko top player = 53% of games.
     """
     return {k: min(1.0, cap / v[0]) for k, v in per_player.items() if v[0] > 0}
+
+
+# Seed players are the ~30,000 players whose match histories we download. They appear in
+# every one of their own games (about 17% of all player rows), so the same people repeat
+# over and over. Stats leave out the seed's own row in each game and use the other 9
+# players, who come from ordinary matchmaking. Raw game counts (pick rate, "games played")
+# still include everyone.
+SEED_ROW = "(q.seed_puuid IS NOT NULL AND q.seed_puuid = p.puuid)"
 
 
 def patch_key(patch):
@@ -144,11 +168,16 @@ def export(db_path="league.db", out_path="docs/data.js", patches_arg=None):
 
     # Per-player rows, so each player's influence can be capped (see player_weights()).
     player_rows = conn.execute(f"""
-        SELECT m.tier, p.role, p.champion_id, p.puuid, COUNT(*), SUM(p.win),
+        SELECT m.tier, p.role, p.champion_id, p.puuid, {SEED_ROW} AS is_seed, COUNT(*), SUM(p.win),
                SUM(COALESCE(p.phys_dmg, 0)), SUM(COALESCE(p.magic_dmg, 0)), SUM(COALESCE(p.true_dmg, 0))
         FROM participants p JOIN matches m ON m.match_id = p.match_id
+        LEFT JOIN match_queue q ON q.match_id = p.match_id
         WHERE {GOOD} AND {pf} AND p.role IS NOT NULL
-        GROUP BY m.tier, p.role, p.champion_id, p.puuid""", patches).fetchall()
+        GROUP BY m.tier, p.role, p.champion_id, p.puuid, is_seed""", patches).fetchall()
+    try:
+        population = {t: n for t, n in conn.execute("SELECT tier, SUM(players) FROM ladder_sizes GROUP BY tier")}
+    except sqlite3.OperationalError:          # table not created yet (Data_Gather.py hasn't run since the update)
+        population = {}
 
     ban_rows = conn.execute(f"""
         SELECT m.tier, b.champion_id, COUNT(DISTINCT b.match_id)
@@ -160,29 +189,44 @@ def export(db_path="league.db", out_path="docs/data.js", patches_arg=None):
         FROM participants p
         JOIN matches m ON m.match_id = p.match_id
         JOIN participants o ON o.match_id = p.match_id AND o.role = p.role AND o.team_id != p.team_id
-        WHERE {GOOD} AND {pf} AND p.role IS NOT NULL
+        LEFT JOIN match_queue q ON q.match_id = p.match_id
+        WHERE {GOOD} AND {pf} AND p.role IS NOT NULL AND NOT {SEED_ROW}
         GROUP BY m.tier, p.role, p.champion_id, p.puuid, o.champion_id""", patches).fetchall()
 
     groups, weights = {}, {}
     for gkey, g in TIER_GROUPS.items():
         in_group = (lambda t: True) if g["tiers"] is None else (lambda t, ts=g["tiers"]: t in ts)
 
-        # Each player's totals on each champion + role within this rank group.
-        per_player = defaultdict(lambda: [0, 0, 0, 0, 0])   # (role, champ, puuid) -> [games, wins, phys, magic, true]
-        for tier, role, cid, puuid, n, w, ph, mg, tr in player_rows:
-            if in_group(tier):
-                for i, v in enumerate((n, w, ph, mg, tr)):
-                    per_player[(role, cid, puuid)][i] += v
-        wt = player_weights(per_player)
-        weights[gkey] = wt
+        tw = tier_weights(games_by_tier, population, g["tiers"] or list(games_by_tier))
 
-        # combo -> [weighted games, weighted wins, phys, magic, true, raw games, top player's raw games, players]
-        combos = defaultdict(lambda: [0.0, 0.0, 0, 0, 0, 0, 0, 0])
-        for (role, cid, puuid), (n, w, ph, mg, tr) in per_player.items():
+        # Each player's totals on each champion + role within this rank group (seed rows left out).
+        # (role, champ, puuid) -> [games, tier-weighted games, tier-weighted wins, phys, magic, true]
+        per_player = defaultdict(lambda: [0, 0.0, 0.0, 0, 0, 0])
+        raw_games = defaultdict(int)                       # (role, champ) -> all games incl. seed rows
+        for tier, role, cid, puuid, seed, n, w, ph, mg, tr in player_rows:
+            if not in_group(tier):
+                continue
+            raw_games[(role, cid)] += n
+            if seed:
+                continue
+            t = tw.get(tier, 1.0)
+            pp = per_player[(role, cid, puuid)]
+            pp[0] += n; pp[1] += n * t; pp[2] += w * t
+            pp[3] += ph; pp[4] += mg; pp[5] += tr
+        wt = player_weights(per_player)
+        weights[gkey] = (wt, tw)
+
+        # combo -> [weighted games, weighted wins, phys, magic, true, raw games, top player's games, players]
+        #          + [non-seed games]
+        combos = defaultdict(lambda: [0.0, 0.0, 0, 0, 0, 0, 0, 0, 0])
+        for (role, cid, puuid), (n, tn, tw_wins, ph, mg, tr) in per_player.items():
             c, x = combos[(role, cid)], wt[(role, cid, puuid)]
-            c[0] += n * x; c[1] += w * x
+            c[0] += tn * x; c[1] += tw_wins * x
             c[2] += ph; c[3] += mg; c[4] += tr
-            c[5] += n; c[6] = max(c[6], n); c[7] += 1
+            c[6] = max(c[6], n); c[7] += 1; c[8] += n
+        for k, v in raw_games.items():
+            if k in combos:
+                combos[k][5] = v
 
         bans = defaultdict(int)
         for tier, cid, n in ban_rows:
@@ -191,7 +235,7 @@ def export(db_path="league.db", out_path="docs/data.js", patches_arg=None):
         mus = defaultdict(lambda: [0.0, 0.0])               # (role, champ, opp) -> [weighted games, weighted wins]
         for tier, role, cid, puuid, oid, n, w in matchup_rows:
             if in_group(tier):
-                x = wt.get((role, cid, puuid), 1.0)
+                x = wt.get((role, cid, puuid), 1.0) * tw.get(tier, 1.0)
                 mus[(role, cid, oid)][0] += n * x
                 mus[(role, cid, oid)][1] += w * x
 
@@ -205,14 +249,14 @@ def export(db_path="league.db", out_path="docs/data.js", patches_arg=None):
             shown = {cid for (r, cid), v in combos.items() if r == role and v[0] >= MIN_COMBO_GAMES}
             combo_list = []
             for cid in sorted(shown):
-                n, w, ph, mg, tr, raw, top, players = combos[(role, cid)]
+                n, w, ph, mg, tr, raw, top, players, nonseed = combos[(role, cid)]
                 spread, safe, k = matchup_spread(by_champ[(role, cid)])
                 dmg = max(ph + mg + tr, 1)
                 combo_list.append([cid, round(n), round(w),
                                    None if spread is None else round(spread, 4),
                                    None if safe is None else round(safe, 4), k,
                                    round(ph / dmg, 3), round(mg / dmg, 3), round(tr / dmg, 3),
-                                   raw, round(top / raw, 3), players])
+                                   raw, round(top / max(nonseed, 1), 3), players])
             mu_list = [[cid, oid, round(n), round(w)] for (r, cid, oid), (n, w) in mus.items()
                        if r == role and cid in shown and oid in shown and n >= MIN_MATCHUP_GAMES]
             roles[role] = {"combos": combo_list, "matchups": sorted(mu_list)}
@@ -223,6 +267,7 @@ def export(db_path="league.db", out_path="docs/data.js", patches_arg=None):
 
     used = {c[0] for g in groups.values() for r in g["roles"].values() for c in r["combos"]}
     out_dir = os.path.dirname(out_path) or "."
+    os.makedirs(out_dir, exist_ok=True)
     build_meta, build_items = export_builds(conn, patches, groups, out_dir, weights)
     data = {
         "generated": time.strftime("%Y-%m-%d %H:%M"),
@@ -243,6 +288,8 @@ def export(db_path="league.db", out_path="docs/data.js", patches_arg=None):
         f.write(";\n")
 
     print(f"patches {', '.join(patches)}")
+    print("rank weighting: " + ("by real ladder population" if population else
+                                "off (run `python Data_Gather.py ladder-sizes` to weight ranks by real population)"))
     for gkey, g in groups.items():
         counts = ", ".join(f"{r} {len(v['combos'])}" for r, v in g["roles"].items())
         print(f"{g['label']:<20} {g['games']:>6} games | champions shown: {counts}")
@@ -383,7 +430,8 @@ def export_builds(conn, patches, groups, out_dir, weights=None):
         FROM builds b
         JOIN participants p ON p.match_id = b.match_id AND p.puuid = b.puuid
         JOIN matches m ON m.match_id = b.match_id
-        WHERE {GOOD} AND {pf} AND p.role IS NOT NULL""", patches)
+        LEFT JOIN match_queue q ON q.match_id = b.match_id
+        WHERE {GOOD} AND {pf} AND p.role IS NOT NULL AND NOT {SEED_ROW}""", patches)
     for mid, purchases, skills, tier, role, cid, team, win, puuid in rows:
         enemy = team_share.get((mid, 200 if team == 100 else 100))
         if enemy is None:
@@ -405,7 +453,8 @@ def export_builds(conn, patches, groups, out_dir, weights=None):
 
         for group in tier_groups.get(tier, ["all"]):
             timeline_games[group] += 1
-            x = weights.get(group, {}).get((role, cid, puuid), 1.0)   # player cap weight
+            wt_g, tw_g = weights.get(group, ({}, {}))
+            x = wt_g.get((role, cid, puuid), 1.0) * tw_g.get(tier, 1.0)   # player cap x rank population weight
             xw = x * win
             for comp in ("gen", comp_type(enemy)):
                 a = acc[(group, role, cid, comp)]

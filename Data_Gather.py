@@ -8,6 +8,8 @@ without losing progress or wasting API calls.
                                                   #    (round-robin: run nightly and it cycles through everyone)
     python Data_Gather.py matches     # 3. download + parse queued matches (and their timelines)
     python Data_Gather.py timelines   #    timelines for matches stored before timelines were collected
+    python Data_Gather.py ladder-sizes            # (monthly) count players in every division, to weight
+                                                  #    "All ranks" stats by the real ladder (~600 calls)
     python Data_Gather.py backfill-frames --limit 3000  # re-download timelines of stored matches (newest first)
                                                   #    to keep the full timeline + per-minute snapshots
     python Data_Gather.py status                  # progress per tier
@@ -112,26 +114,70 @@ def collect_players(client, conn, per_division=1000):
 
 
 # ------------------------------------------------------------------ step 2
-def query_match_ids(client, conn, players=5000, days=14, count=20):
+def query_match_ids(client, conn, players=5000, days=14, count=20, rank_refresh_days=30):
     """
     Round-robin refresh of the player pool. Each run takes the `players` sampled players
     whose IDs were checked longest ago (never-checked first) and asks Riot only for games
     played SINCE that player's last check (at most `days` back), up to `count` per player.
     No overlap with earlier runs, so no wasted calls. 5,000 players is about 1.7 hours on
     a dev key; run it nightly and the whole pool (~30,000) is revisited about every 6 nights.
+
+    Ranks go stale as players climb and fall, so a player whose rank was last checked over
+    `rank_refresh_days` ago gets one extra call to look it up first. Their new games are
+    then labeled with their current tier (about +20% calls on a typical night).
     """
     pool = db.players_to_refresh(conn, players)
     now = int(time.time())
     print(f"{len(pool)} players to check (least recently checked first)")
     total = 0
-    for i, (puuid, tier, division, last) in enumerate(pool, 1):
+    refreshed = moved = 0
+    for i, (puuid, tier, division, last, rank_checked) in enumerate(pool, 1):
+        if not rank_checked or rank_checked < now - rank_refresh_days * 86400:
+            solo = db.update_player_rank(conn, puuid, client.get_league_by_puuid(puuid))
+            refreshed += 1
+            if solo and (solo.get("tier"), solo.get("rank")) != (tier, division):
+                moved += 1
+                tier, division = solo.get("tier"), solo.get("rank")
         start_time = max(last or 0, now - days * 86400)
         ids = client.get_match_ids(puuid, count=count, queue=420, start_time=start_time)
         total += db.enqueue_match_ids(conn, ids, puuid, tier, division)
         db.mark_ids_fetched(conn, puuid)
         conn.commit()
         if i % 100 == 0 or i == len(pool):
-            print(f"  {i}/{len(pool)} players, {total} new matches queued")
+            print(f"  {i}/{len(pool)} players, {total} new matches queued, "
+                  f"{refreshed} ranks refreshed ({moved} changed)")
+
+
+def measure_ladder(client, conn):
+    """
+    Counts the players in every division of the real ladder, so export_site.py can weight
+    "All ranks" by real population (there are far more Silver players than Diamond).
+    Finds each division's last page by doubling, then binary search: about 20 calls per
+    division, ~600 in total. Re-run monthly.
+    """
+    def page_len(tier, division, page):
+        return len(client.get_league_entries(tier, division, page=page))
+
+    for tier in LOWER_TIERS:
+        for division in ["IV", "III", "II", "I"]:
+            hi = 1
+            while page_len(tier, division, hi) == PAGE_SIZE:     # double until a short/empty page
+                hi *= 2
+            lo = hi // 2 if hi > 1 else 1                         # lo is full (or 1), hi is not full
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if page_len(tier, division, mid) == PAGE_SIZE:
+                    lo = mid
+                else:
+                    hi = mid
+            last = page_len(tier, division, hi)
+            n = (hi - 1) * PAGE_SIZE + last
+            db.save_ladder_size(conn, tier, division, n)
+            print(f"{tier:<11} {division:<3} ~{n:>8,} players")
+    for tier in db.APEX_TIERS:
+        n = len(client.get_league(tier.lower()).get("entries", []))
+        db.save_ladder_size(conn, tier, "I", n)
+        print(f"{tier:<11} {'I':<3} ~{n:>8,} players")
 
 
 def import_match_id_file(conn, path="matchID.txt"):
@@ -225,8 +271,13 @@ def status(conn):
         print(f"{r['tier']:<12}{r['sampled_players']:>9}{r['players_done']:>10}"
               f"{r['matches_pending']:>10}{r['solo_games_stored']:>8}{r['with_timeline']:>11}")
     raw = conn.execute("SELECT COUNT(*) FROM raw_timelines").fetchone()[0]
+    arch = conn.execute("SELECT method, COUNT(*) FROM unorganized GROUP BY method").fetchall()
+    sizes = conn.execute("SELECT COUNT(*), MAX(measured_at) FROM ladder_sizes").fetchone()
     oldest = conn.execute("SELECT MIN(ids_fetched_at), MAX(ids_fetched_at) FROM players WHERE sampled = 1").fetchone()
     print(f"\nfull timelines kept (raw + per-minute frames): {raw}")
+    print(f"unorganized archive: {dict((r[0], r[1]) for r in arch) or 'empty'}")
+    print("ladder sizes: " + (f"{sizes[0]} divisions, measured {time.strftime('%Y-%m-%d', time.localtime(sizes[1]))}"
+                              if sizes[0] else "never measured (run `ladder-sizes`)"))
     if oldest[0]:
         print(f"player pool: oldest check {time.strftime('%Y-%m-%d', time.localtime(oldest[0]))}, "
               f"newest {time.strftime('%Y-%m-%d', time.localtime(oldest[1]))}")
@@ -236,7 +287,7 @@ def status(conn):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="League data collection")
     ap.add_argument("step", choices=["players", "mark-stale", "ids", "matches", "status",
-                                     "champions", "items", "backfill-damage", "timelines", "backfill-frames",
+                                     "champions", "items", "backfill-damage", "timelines", "backfill-frames", "ladder-sizes",
                                      "import-ids"])
     ap.add_argument("--per-division", type=int, default=1000, help="players sampled per division (players step)")
     ap.add_argument("--per-player", type=int, default=20,
@@ -268,6 +319,9 @@ def main(argv=None):
             import_match_id_file(conn)
         else:
             client = RiotClient()
+            # Keep every response we get (ladder pages, match-ID lists, rank lookups) in the
+            # `unorganized` table, for later use. Identical responses are stored once.
+            client.on_response = lambda m, p, prm, data: db.archive_response(conn, m, p, prm, data)
             if args.step == "players":
                 collect_players(client, conn, args.per_division)
             elif args.step == "ids":
@@ -279,6 +333,8 @@ def main(argv=None):
                 backfill_timelines(client, conn, limit=args.limit)
             elif args.step == "backfill-frames":
                 backfill_frames(client, conn, limit=args.limit)
+            elif args.step == "ladder-sizes":
+                measure_ladder(client, conn)
     except RiotAuthError as e:
         print(f"API key rejected ({e.status}). Dev keys expire every 24h - "
               f"get a new one at developer.riotgames.com and put it in api_key.txt.")
